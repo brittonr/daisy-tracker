@@ -1,0 +1,748 @@
+use std::sync::Arc;
+use parking_lot::RwLock;
+use crossbeam::channel::Sender;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    backend::Backend,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Table},
+    Frame,
+};
+use anyhow::Result;
+
+use crate::midi::MidiMessage;
+use crate::state::{Duration as NoteDuration, Pattern, Step, Transport};
+
+const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+fn note_to_name(note: u8) -> String {
+    if note == 0 {
+        return "---".to_string();
+    }
+    let octave = (note / 12) as i8 - 1;
+    let name = NOTE_NAMES[(note % 12) as usize];
+    format!("{}{}", name, octave)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackerMode {
+    Normal,
+    Select,
+    Command,
+}
+
+pub struct TrackerApp {
+    pattern: Arc<RwLock<Pattern>>,
+    transport: Transport,
+    midi_tx: Sender<MidiMessage>,
+
+    // Cursor position
+    cursor_row: usize,
+    cursor_col: usize,
+
+    // Selection (rectangular)
+    selection_start_row: usize,
+    selection_end_row: usize,
+    selection_start_col: usize,
+    selection_end_col: usize,
+
+    // Clipboard
+    clipboard: Option<Vec<Vec<CellValue>>>,
+
+    // Mode
+    mode: TrackerMode,
+    command_buffer: String,
+
+    // Status
+    status_message: String,
+    status_type: StatusType,
+    modified: bool,
+
+    // Settings
+    current_octave: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CellValue {
+    Note(u8),
+    Velocity(u8),
+    Duration(NoteDuration),
+    FxParam(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusType {
+    Info,
+    Success,
+    Error,
+}
+
+impl TrackerApp {
+    pub fn new(
+        pattern: Arc<RwLock<Pattern>>,
+        transport: Transport,
+        midi_tx: Sender<MidiMessage>,
+    ) -> Self {
+        Self {
+            pattern,
+            transport,
+            midi_tx,
+            cursor_row: 0,
+            cursor_col: 0,
+            selection_start_row: 0,
+            selection_end_row: 0,
+            selection_start_col: 0,
+            selection_end_col: 0,
+            clipboard: None,
+            mode: TrackerMode::Normal,
+            command_buffer: String::new(),
+            status_message: String::new(),
+            status_type: StatusType::Info,
+            modified: false,
+            current_octave: 4,
+        }
+    }
+
+    pub fn render<B: Backend>(&mut self, f: &mut Frame<B>) {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),  // Header
+                Constraint::Min(0),     // Matrix
+                Constraint::Length(10), // Help/Status
+            ])
+            .split(f.area());
+
+        self.render_header(f, chunks[0]);
+        self.render_matrix(f, chunks[1]);
+        self.render_footer(f, chunks[2]);
+    }
+
+    fn render_header<B: Backend>(&self, f: &mut Frame<B>, area: Rect) {
+        let pattern = self.pattern.read();
+        let transport_state = self.transport.get_state();
+
+        let modified_mark = if self.modified { "[+] " } else { "    " };
+        let mode_str = match self.mode {
+            TrackerMode::Normal => "",
+            TrackerMode::Select => "[SELECT]",
+            TrackerMode::Command => "[COMMAND]",
+        };
+
+        let status = if transport_state.playing {
+            "▶ PLAYING"
+        } else {
+            "⏸ STOPPED"
+        };
+
+        let header_text = format!(
+            "{}{}.toml | Tempo: {} BPM | {} | Step {}/{}",
+            modified_mark,
+            pattern.name,
+            pattern.tempo,
+            status,
+            transport_state.current_step + 1,
+            pattern.len()
+        );
+
+        let header = Paragraph::new(header_text)
+            .style(Style::default().fg(Color::Cyan))
+            .block(Block::default().borders(Borders::ALL).title("Daisy Tracker"));
+
+        f.render_widget(header, area);
+    }
+
+    fn render_matrix<B: Backend>(&mut self, f: &mut Frame<B>, area: Rect) {
+        let pattern = self.pattern.read();
+        let transport_state = self.transport.get_state();
+
+        // Column headers
+        let header_cells = vec![
+            Cell::from("Row"),
+            Cell::from("Note1"),
+            Cell::from("Note2"),
+            Cell::from("Note3"),
+            Cell::from("Note4"),
+            Cell::from("Vel"),
+            Cell::from("Dur"),
+            Cell::from("FX"),
+        ];
+        let header = Row::new(header_cells).style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+
+        // Data rows
+        let rows: Vec<Row> = pattern
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(row_idx, step)| {
+                let is_cursor_row = row_idx == self.cursor_row;
+                let is_playing = row_idx == transport_state.current_step && transport_state.playing;
+                let is_selected_row = self.is_row_in_selection(row_idx);
+
+                let row_num = if is_playing {
+                    format!("▶{:2}", row_idx)
+                } else {
+                    format!(" {:2}", row_idx)
+                };
+
+                let mut cells = vec![Cell::from(row_num)];
+
+                // Note columns
+                for col_idx in 0..4 {
+                    let note = step.notes[col_idx];
+                    let note_str = note_to_name(note);
+                    cells.push(self.styled_cell(note_str, row_idx, col_idx, is_playing, is_selected_row));
+                }
+
+                // Velocity
+                let vel_str = format!("{:3}", step.velocity);
+                cells.push(self.styled_cell(vel_str, row_idx, 4, is_playing, is_selected_row));
+
+                // Duration
+                let dur_str = match step.duration {
+                    NoteDuration::Eighth => "1/8",
+                    NoteDuration::Quarter => "1/4",
+                    NoteDuration::Half => "1/2",
+                    NoteDuration::Whole => " 1 ",
+                };
+                cells.push(self.styled_cell(dur_str.to_string(), row_idx, 5, is_playing, is_selected_row));
+
+                // FX
+                let fx_str = if step.fx_param > 0 {
+                    format!("{:3}", step.fx_param)
+                } else {
+                    "---".to_string()
+                };
+                cells.push(self.styled_cell(fx_str, row_idx, 6, is_playing, is_selected_row));
+
+                Row::new(cells)
+            })
+            .collect();
+
+        let widths = [
+            Constraint::Length(4),  // Row
+            Constraint::Length(6),  // Note1
+            Constraint::Length(6),  // Note2
+            Constraint::Length(6),  // Note3
+            Constraint::Length(6),  // Note4
+            Constraint::Length(5),  // Vel
+            Constraint::Length(5),  // Dur
+            Constraint::Length(5),  // FX
+        ];
+
+        let table = Table::new(rows, widths)
+            .header(header)
+            .block(Block::default().borders(Borders::ALL).title("Pattern"));
+
+        f.render_widget(table, area);
+    }
+
+    fn styled_cell(
+        &self,
+        text: String,
+        row_idx: usize,
+        col_idx: usize,
+        is_playing: bool,
+        is_selected_row: bool,
+    ) -> Cell {
+        let is_cursor_cell = row_idx == self.cursor_row && col_idx == self.cursor_col;
+        let is_selected_cell = self.is_cell_in_selection(row_idx, col_idx);
+
+        let style = if is_cursor_cell {
+            Style::default()
+                .bg(Color::Yellow)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD)
+        } else if is_playing {
+            Style::default().fg(Color::Cyan)
+        } else if is_selected_cell {
+            Style::default().bg(Color::DarkGray)
+        } else {
+            Style::default()
+        };
+
+        Cell::from(text).style(style)
+    }
+
+    fn is_row_in_selection(&self, row: usize) -> bool {
+        let start = self.selection_start_row.min(self.selection_end_row);
+        let end = self.selection_start_row.max(self.selection_end_row);
+        row >= start && row <= end
+    }
+
+    fn is_cell_in_selection(&self, row: usize, col: usize) -> bool {
+        let row_start = self.selection_start_row.min(self.selection_end_row);
+        let row_end = self.selection_start_row.max(self.selection_end_row);
+        let col_start = self.selection_start_col.min(self.selection_end_col);
+        let col_end = self.selection_start_col.max(self.selection_end_col);
+
+        row >= row_start && row <= row_end && col >= col_start && col <= col_end
+    }
+
+    fn render_footer<B: Backend>(&self, f: &mut Frame<B>, area: Rect) {
+        let footer_text = if self.mode == TrackerMode::Command {
+            format!(":{}_", self.command_buffer)
+        } else if !self.status_message.is_empty() {
+            let prefix = match self.status_type {
+                StatusType::Success => "✓",
+                StatusType::Error => "✗",
+                StatusType::Info => "ℹ",
+            };
+            format!("{} {}", prefix, self.status_message)
+        } else {
+            let clipboard_info = if let Some(ref clip) = self.clipboard {
+                format!(" | 📋 {}×{}", clip[0].len(), clip.len())
+            } else {
+                String::new()
+            };
+
+            format!(
+                "Col: {} | Octave: {}{}\n\
+                h/l/j/k=Nav | v=Select | x=SelectRow | y/d/p=Yank/Del/Paste | :=Command",
+                match self.cursor_col {
+                    0 => "Note1",
+                    1 => "Note2",
+                    2 => "Note3",
+                    3 => "Note4",
+                    4 => "Vel",
+                    5 => "Dur",
+                    6 => "FX",
+                    _ => "?",
+                },
+                self.current_octave,
+                clipboard_info
+            )
+        };
+
+        let footer_color = match self.status_type {
+            StatusType::Success => Color::Green,
+            StatusType::Error => Color::Red,
+            StatusType::Info => Color::White,
+        };
+
+        let footer = Paragraph::new(footer_text)
+            .style(Style::default().fg(footer_color))
+            .block(Block::default().borders(Borders::ALL));
+
+        f.render_widget(footer, area);
+    }
+
+    /// Handle keyboard input - returns true if app should quit
+    pub fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
+        // Command mode handling
+        if self.mode == TrackerMode::Command {
+            return self.handle_command_key(key);
+        }
+
+        // Normal mode handling
+        match key.code {
+            // Enter command mode
+            KeyCode::Char(':') if !matches!(key.modifiers, KeyModifiers::SHIFT) => {
+                self.mode = TrackerMode::Command;
+                self.command_buffer.clear();
+                self.status_message.clear();
+            }
+
+            // Ctrl+C always quits
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Ok(true);
+            }
+
+            // Select mode toggle (Helix 'v')
+            KeyCode::Char('v') => {
+                self.mode = if self.mode == TrackerMode::Select {
+                    TrackerMode::Normal
+                } else {
+                    TrackerMode::Select
+                };
+            }
+
+            // Select row (Helix 'x')
+            KeyCode::Char('x') => {
+                self.selection_start_row = self.cursor_row;
+                self.selection_end_row = self.cursor_row;
+                self.selection_start_col = 0;
+                self.selection_end_col = 6;
+            }
+
+            // Collapse selection (Helix ';')
+            KeyCode::Char(';') => {
+                self.selection_start_row = self.cursor_row;
+                self.selection_end_row = self.cursor_row;
+                self.selection_start_col = self.cursor_col;
+                self.selection_end_col = self.cursor_col;
+                self.mode = TrackerMode::Normal;
+            }
+
+            // Navigation
+            KeyCode::Char('h') => self.move_cursor_left(),
+            KeyCode::Char('l') => self.move_cursor_right(),
+            KeyCode::Char('j') => self.move_cursor_down(),
+            KeyCode::Char('k') => self.move_cursor_up(),
+
+            // Playback
+            KeyCode::Char(' ') => {
+                self.transport.toggle();
+            }
+
+            // Yank (copy)
+            KeyCode::Char('y') => {
+                self.yank_selection();
+            }
+
+            // Delete (cut)
+            KeyCode::Char('d') => {
+                self.delete_selection();
+            }
+
+            // Paste
+            KeyCode::Char('p') => {
+                self.paste_clipboard(false);
+            }
+            KeyCode::Char('P') => {
+                self.paste_clipboard(true);
+            }
+
+            // Clear
+            KeyCode::Char('c') if self.mode == TrackerMode::Normal => {
+                self.clear_selection();
+            }
+
+            // Note entry (0-9)
+            KeyCode::Char(ch) if ch.is_ascii_digit() && self.cursor_col < 4 => {
+                self.enter_note(ch as u8 - b'0');
+            }
+
+            // Adjust value
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.adjust_value(1);
+            }
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                self.adjust_value(-1);
+            }
+
+            // Octave
+            KeyCode::Char('q') => {
+                self.current_octave = self.current_octave.saturating_sub(1).max(1);
+            }
+            KeyCode::Char('w') => {
+                self.current_octave = self.current_octave.saturating_add(1).min(7);
+            }
+
+            // Tempo
+            KeyCode::Char('t') => {
+                let mut pattern = self.pattern.write();
+                pattern.tempo = pattern.tempo.saturating_sub(10).max(30);
+                self.transport.set_tempo(pattern.tempo);
+            }
+            KeyCode::Char('T') => {
+                let mut pattern = self.pattern.write();
+                pattern.tempo = pattern.tempo.saturating_add(10).min(240);
+                self.transport.set_tempo(pattern.tempo);
+            }
+
+            _ => {}
+        }
+
+        Ok(false)
+    }
+
+    fn handle_command_key(&mut self, key: KeyEvent) -> Result<bool> {
+        match key.code {
+            KeyCode::Enter => {
+                let should_quit = self.execute_command()?;
+                self.mode = TrackerMode::Normal;
+                self.command_buffer.clear();
+                return Ok(should_quit);
+            }
+            KeyCode::Esc => {
+                self.mode = TrackerMode::Normal;
+                self.command_buffer.clear();
+                self.status_message.clear();
+            }
+            KeyCode::Backspace => {
+                self.command_buffer.pop();
+            }
+            KeyCode::Char(c) => {
+                self.command_buffer.push(c);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn execute_command(&mut self) -> Result<bool> {
+        let cmd = self.command_buffer.trim();
+
+        match cmd {
+            "q" | "quit" => {
+                if self.modified {
+                    self.status_message = "Unsaved changes! Use :q! or :wq".to_string();
+                    self.status_type = StatusType::Error;
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
+            }
+            "q!" | "quit!" => Ok(true),
+            "w" | "write" => {
+                self.save_pattern(None)?;
+                Ok(false)
+            }
+            "wq" => {
+                self.save_pattern(None)?;
+                Ok(true)
+            }
+            cmd if cmd.starts_with("w ") => {
+                let filename = cmd.strip_prefix("w ").unwrap();
+                self.save_pattern(Some(filename.to_string()))?;
+                Ok(false)
+            }
+            cmd if cmd.starts_with("e ") => {
+                let filename = cmd.strip_prefix("e ").unwrap();
+                self.load_pattern(filename)?;
+                Ok(false)
+            }
+            _ => {
+                self.status_message = format!("Unknown command: {}", cmd);
+                self.status_type = StatusType::Error;
+                Ok(false)
+            }
+        }
+    }
+
+    fn save_pattern(&mut self, filename: Option<String>) -> Result<()> {
+        let pattern = self.pattern.read();
+        let name = filename.unwrap_or_else(|| pattern.name.clone());
+        let filepath = if name.ends_with(".toml") {
+            name.clone()
+        } else {
+            format!("{}.toml", name)
+        };
+
+        let toml_str = toml::to_string_pretty(&*pattern)?;
+        std::fs::write(&filepath, toml_str)?;
+
+        self.modified = false;
+        self.status_message = format!("Saved to {}", filepath);
+        self.status_type = StatusType::Success;
+
+        Ok(())
+    }
+
+    fn load_pattern(&mut self, filename: &str) -> Result<()> {
+        let filepath = if filename.ends_with(".toml") {
+            filename.to_string()
+        } else {
+            format!("{}.toml", filename)
+        };
+
+        let toml_str = std::fs::read_to_string(&filepath)?;
+        let loaded: Pattern = toml::from_str(&toml_str)?;
+
+        let mut pattern = self.pattern.write();
+        *pattern = loaded;
+
+        self.modified = false;
+        self.status_message = format!("Loaded {}", filepath);
+        self.status_type = StatusType::Success;
+
+        Ok(())
+    }
+
+    fn move_cursor_left(&mut self) {
+        if self.mode == TrackerMode::Select {
+            self.cursor_col = self.cursor_col.saturating_sub(1);
+            self.selection_start_col = self.cursor_col;
+        } else {
+            self.cursor_col = self.cursor_col.saturating_sub(1);
+        }
+    }
+
+    fn move_cursor_right(&mut self) {
+        if self.mode == TrackerMode::Select {
+            self.cursor_col = (self.cursor_col + 1).min(6);
+            self.selection_end_col = self.cursor_col;
+        } else {
+            self.cursor_col = (self.cursor_col + 1).min(6);
+        }
+    }
+
+    fn move_cursor_down(&mut self) {
+        let pattern_len = self.pattern.read().len();
+        if self.mode == TrackerMode::Select {
+            self.cursor_row = (self.cursor_row + 1).min(pattern_len - 1);
+            self.selection_end_row = self.cursor_row;
+        } else {
+            self.cursor_row = (self.cursor_row + 1).min(pattern_len - 1);
+        }
+    }
+
+    fn move_cursor_up(&mut self) {
+        if self.mode == TrackerMode::Select {
+            self.cursor_row = self.cursor_row.saturating_sub(1);
+            self.selection_start_row = self.cursor_row;
+        } else {
+            self.cursor_row = self.cursor_row.saturating_sub(1);
+        }
+    }
+
+    fn enter_note(&mut self, scale_degree: u8) {
+        let scale = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16]; // C major
+        if (scale_degree as usize) < scale.len() {
+            let note = (self.current_octave * 12) + scale[scale_degree as usize];
+
+            let mut pattern = self.pattern.write();
+            pattern.steps[self.cursor_row].notes[self.cursor_col] = note;
+
+            self.modified = true;
+            self.status_message.clear();
+
+            // Auto-advance to next row (tracker behavior)
+            drop(pattern);
+            self.cursor_row = (self.cursor_row + 1).min(self.pattern.read().len() - 1);
+        }
+    }
+
+    fn adjust_value(&mut self, delta: i32) {
+        let mut pattern = self.pattern.write();
+        let step = &mut pattern.steps[self.cursor_row];
+
+        match self.cursor_col {
+            0..=3 => {
+                // Adjust note by semitone
+                let current = step.notes[self.cursor_col];
+                if current > 0 {
+                    step.notes[self.cursor_col] = ((current as i32 + delta).clamp(1, 127)) as u8;
+                    self.modified = true;
+                }
+            }
+            4 => {
+                // Adjust velocity
+                step.velocity = ((step.velocity as i32 + delta * 10).clamp(10, 127)) as u8;
+                self.modified = true;
+            }
+            5 => {
+                // Cycle duration
+                if delta > 0 {
+                    step.duration = step.duration.next();
+                }
+                self.modified = true;
+            }
+            6 => {
+                // Adjust FX
+                step.fx_param = ((step.fx_param as i32 + delta * 10).clamp(0, 127)) as u8;
+                self.modified = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn yank_selection(&mut self) {
+        let row_start = self.selection_start_row.min(self.selection_end_row);
+        let row_end = self.selection_start_row.max(self.selection_end_row);
+        let col_start = self.selection_start_col.min(self.selection_end_col);
+        let col_end = self.selection_start_col.max(self.selection_end_col);
+
+        let pattern = self.pattern.read();
+        let mut copied = Vec::new();
+
+        for row in row_start..=row_end {
+            if row < pattern.steps.len() {
+                let mut row_data = Vec::new();
+                for col in col_start..=col_end {
+                    let cell = self.get_cell_value(&pattern.steps[row], col);
+                    row_data.push(cell);
+                }
+                copied.push(row_data);
+            }
+        }
+
+        self.clipboard = Some(copied);
+    }
+
+    fn delete_selection(&mut self) {
+        self.yank_selection();
+        self.clear_selection();
+    }
+
+    fn clear_selection(&mut self) {
+        let row_start = self.selection_start_row.min(self.selection_end_row);
+        let row_end = self.selection_start_row.max(self.selection_end_row);
+        let col_start = self.selection_start_col.min(self.selection_end_col);
+        let col_end = self.selection_start_col.max(self.selection_end_col);
+
+        let mut pattern = self.pattern.write();
+
+        for row in row_start..=row_end {
+            if row < pattern.steps.len() {
+                for col in col_start..=col_end {
+                    self.clear_cell(&mut pattern.steps[row], col);
+                }
+            }
+        }
+
+        self.modified = true;
+        self.status_message.clear();
+    }
+
+    fn paste_clipboard(&mut self, before: bool) {
+        if let Some(ref clipboard) = self.clipboard {
+            let paste_row = if before {
+                self.cursor_row
+            } else {
+                self.cursor_row
+            };
+            let paste_col = self.cursor_col;
+
+            let mut pattern = self.pattern.write();
+
+            for (r_offset, row_data) in clipboard.iter().enumerate() {
+                let target_row = paste_row + r_offset;
+                if target_row < pattern.steps.len() {
+                    for (c_offset, value) in row_data.iter().enumerate() {
+                        let target_col = paste_col + c_offset;
+                        if target_col < 7 {
+                            self.set_cell_value(&mut pattern.steps[target_row], target_col, *value);
+                        }
+                    }
+                }
+            }
+
+            self.modified = true;
+            self.status_message.clear();
+        }
+    }
+
+    fn get_cell_value(&self, step: &Step, col: usize) -> CellValue {
+        match col {
+            0..=3 => CellValue::Note(step.notes[col]),
+            4 => CellValue::Velocity(step.velocity),
+            5 => CellValue::Duration(step.duration),
+            6 => CellValue::FxParam(step.fx_param),
+            _ => CellValue::Note(0),
+        }
+    }
+
+    fn set_cell_value(&self, step: &mut Step, col: usize, value: CellValue) {
+        match (col, value) {
+            (0..=3, CellValue::Note(n)) => step.notes[col] = n,
+            (4, CellValue::Velocity(v)) => step.velocity = v,
+            (5, CellValue::Duration(d)) => step.duration = d,
+            (6, CellValue::FxParam(f)) => step.fx_param = f,
+            _ => {}
+        }
+    }
+
+    fn clear_cell(&self, step: &mut Step, col: usize) {
+        match col {
+            0..=3 => step.notes[col] = 0,
+            4 => step.velocity = 100,
+            5 => step.duration = NoteDuration::Quarter,
+            6 => step.fx_param = 0,
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "daisy-tracker"
+version = "0.1.0"
+edition = "2021"
+authors = ["brittonr"]
+description = "FastTracker-style MIDI sequencer for Daisy Microcosm"
+license = "MIT"
+
+[dependencies]
+# TUI framework
+ratatui = "0.28"
+crossterm = "0.28"
+
+# MIDI output
+midir = "0.10"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+# Error handling
+anyhow = "1"
+thiserror = "1"
+
+# Concurrency
+crossbeam = "0.8"
+parking_lot = "0.12"
