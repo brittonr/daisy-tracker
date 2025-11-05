@@ -7,9 +7,3 @@ THEME_*.md
 # Backup and temporary files
 *.backup
 *.patch.txt
-tracker_style_patch.txt
-
-# Unused code
-src/theme.rs
-src/lib.rs
-examples/theme_*.rs
