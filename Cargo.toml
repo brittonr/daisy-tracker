@@ -3,7 +3,7 @@ name = "daisy-tracker"
 version = "0.1.0"
 edition = "2021"
 authors = ["brittonr"]
-description = "FastTracker-style MIDI sequencer for Daisy Microcosm"
+description = "FastTracker-style MIDI sequencer with software synthesis"
 license = "MIT"
 
 [dependencies]
@@ -13,6 +13,11 @@ crossterm = "0.28"
 
 # MIDI output
 midir = "0.10"
+
+# Audio synthesis
+fundsp = "0.20"
+cpal = "0.15"
+midi_fundsp = "0.6"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -25,3 +30,5 @@ thiserror = "1"
 # Concurrency
 crossbeam = "0.8"
 parking_lot = "0.12"
+crossbeam-queue = "0.3.12"
+midi-msg = "0.8.1"

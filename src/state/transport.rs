@@ -2,9 +2,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration as StdDuration, Instant};
 use crossbeam::channel::{Sender, Receiver, unbounded};
+use crossbeam_queue::SegQueue;
 use parking_lot::RwLock;
 use super::pattern::Pattern;
 use crate::midi::MidiMessage;
+use midi_msg::MidiMsg;
 
 /// Transport state (playback position and control)
 #[derive(Debug, Clone)]
@@ -28,6 +30,7 @@ pub struct Transport {
     state: Arc<RwLock<TransportState>>,
     pattern: Arc<RwLock<Pattern>>,
     midi_tx: Sender<MidiMessage>,
+    synth_queue: Option<Arc<SegQueue<MidiMsg>>>,
     control_tx: Sender<TransportControl>,
 }
 
@@ -40,13 +43,18 @@ pub(crate) enum TransportControl {
 }
 
 impl Transport {
-    pub fn new(pattern: Arc<RwLock<Pattern>>, midi_tx: Sender<MidiMessage>) -> (Self, Receiver<TransportControl>) {
+    pub fn new(
+        pattern: Arc<RwLock<Pattern>>,
+        midi_tx: Sender<MidiMessage>,
+        synth_queue: Option<Arc<SegQueue<MidiMsg>>>,
+    ) -> (Self, Receiver<TransportControl>) {
         let (control_tx, control_rx) = unbounded();
 
         let transport = Self {
             state: Arc::new(RwLock::new(TransportState::default())),
             pattern,
             midi_tx,
+            synth_queue,
             control_tx,
         };
 
@@ -63,11 +71,13 @@ impl Transport {
 
     pub fn stop(&self) {
         let _ = self.control_tx.send(TransportControl::Stop);
-        // Also send all notes off immediately
+        // Also send all notes off immediately to MIDI
         let _ = self.midi_tx.send(MidiMessage::ControlChange {
             controller: 123,
             value: 0,
         });
+
+        // Note: All notes off for synth is handled in the playback loop
     }
 
     pub fn toggle(&self) {
@@ -131,12 +141,25 @@ impl Transport {
                     // Collect active notes
                     let active_notes: Vec<u8> = step.notes.iter().copied().filter(|&n| n > 0).collect();
 
-                    // Send all Note Ons
+                    // Send all Note Ons to both MIDI and synth
                     for &note in &active_notes {
+                        // Send to MIDI output
                         let _ = self.midi_tx.send(MidiMessage::NoteOn {
                             note,
                             velocity: step.velocity,
                         });
+
+                        // Send to synth engine
+                        if let Some(ref synth_queue) = self.synth_queue {
+                            use midi_msg::{ChannelVoiceMsg, MidiMsg};
+                            synth_queue.push(MidiMsg::ChannelVoice {
+                                channel: midi_msg::Channel::Ch1,
+                                msg: ChannelVoiceMsg::NoteOn {
+                                    note,
+                                    velocity: step.velocity,
+                                },
+                            });
+                        }
                     }
 
                     // Calculate step duration based on tempo
@@ -151,9 +174,19 @@ impl Transport {
                             match control {
                                 TransportControl::Stop => {
                                     self.state.write().playing = false;
-                                    // Send Note Offs immediately
+                                    // Send Note Offs immediately to both MIDI and synth
                                     for &note in &active_notes {
                                         let _ = self.midi_tx.send(MidiMessage::NoteOff { note });
+                                        if let Some(ref synth_queue) = self.synth_queue {
+                                            use midi_msg::{ChannelVoiceMsg, MidiMsg};
+                                            synth_queue.push(MidiMsg::ChannelVoice {
+                                                channel: midi_msg::Channel::Ch1,
+                                                msg: ChannelVoiceMsg::NoteOff {
+                                                    note,
+                                                    velocity: 64,
+                                                },
+                                            });
+                                        }
                                     }
                                     break;
                                 }
@@ -166,17 +199,37 @@ impl Transport {
 
                         // Check if stopped
                         if !self.state.read().playing {
-                            // Send Note Offs
+                            // Send Note Offs to both MIDI and synth
                             for &note in &active_notes {
                                 let _ = self.midi_tx.send(MidiMessage::NoteOff { note });
+                                if let Some(ref synth_queue) = self.synth_queue {
+                                    use midi_msg::{ChannelVoiceMsg, MidiMsg};
+                                    synth_queue.push(MidiMsg::ChannelVoice {
+                                        channel: midi_msg::Channel::Ch1,
+                                        msg: ChannelVoiceMsg::NoteOff {
+                                            note,
+                                            velocity: 64,
+                                        },
+                                    });
+                                }
                             }
                             break;
                         }
                     }
 
-                    // Send Note Offs at end of step duration
+                    // Send Note Offs at end of step duration to both MIDI and synth
                     for &note in &active_notes {
                         let _ = self.midi_tx.send(MidiMessage::NoteOff { note });
+                        if let Some(ref synth_queue) = self.synth_queue {
+                            use midi_msg::{ChannelVoiceMsg, MidiMsg};
+                            synth_queue.push(MidiMsg::ChannelVoice {
+                                channel: midi_msg::Channel::Ch1,
+                                msg: ChannelVoiceMsg::NoteOff {
+                                    note,
+                                    velocity: 64,
+                                },
+                            });
+                        }
                     }
 
                     // Advance to next step

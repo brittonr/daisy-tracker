@@ -64,16 +64,9 @@ pub struct TrackerApp {
     // Settings
     current_octave: u8,
 
-    // Effect parameters (Microcosm controls)
-    cc_density: u8,      // CC1
-    cc_size: u8,         // CC2
-    cc_mix: u8,          // CC3
-    cc_feedback: u8,     // CC4
-    freeze: bool,        // CC64
-    effect_mode: u8,     // CC70 (0=Granular, 32=Shimmer, 64=Glitch, 96=Clouds)
-
-    // Which effect parameter to adjust with , and .
-    selected_cc: u8,     // 1-4 for which CC to adjust
+    // MIDI recording
+    record_mode: bool,
+    midi_input_rx: Option<crossbeam::channel::Receiver<crate::midi::MidiEvent>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -114,14 +107,66 @@ impl TrackerApp {
             status_type: StatusType::Info,
             modified: false,
             current_octave: 4,
-            cc_density: 30,
-            cc_size: 64,
-            cc_mix: 50,
-            cc_feedback: 64,
-            freeze: false,
-            effect_mode: 0,
-            selected_cc: 3,  // Start with Mix selected (most used)
+            record_mode: false,
+            midi_input_rx: None,
         }
+    }
+
+    /// Enable MIDI input recording
+    pub fn set_midi_input(&mut self, rx: crossbeam::channel::Receiver<crate::midi::MidiEvent>) {
+        self.midi_input_rx = Some(rx);
+    }
+
+    /// Check for incoming MIDI events and process them
+    pub fn process_midi_input(&mut self) {
+        if !self.record_mode {
+            return;
+        }
+
+        // Collect events first to avoid borrow checker issues
+        let events: Vec<_> = if let Some(ref rx) = self.midi_input_rx {
+            let mut events = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if event.is_note_on {
+                    events.push((event.note, event.velocity));
+                }
+            }
+            events
+        } else {
+            return;
+        };
+
+        // Process collected events
+        for (note, velocity) in events {
+            self.record_midi_note(note, velocity);
+        }
+    }
+
+    /// Record a MIDI note into the current pattern step
+    fn record_midi_note(&mut self, note: u8, velocity: u8) {
+        let mut pattern = self.pattern.write();
+        let step = &mut pattern.steps[self.cursor_row];
+
+        // Find first empty note slot
+        for i in 0..4 {
+            if step.notes[i] == 0 {
+                step.notes[i] = note;
+                step.velocity = velocity;
+                self.modified = true;
+
+                // Auto-advance to next row after recording
+                drop(pattern);
+                self.cursor_row = (self.cursor_row + 1).min(self.pattern.read().len() - 1);
+
+                self.status_message = format!("Recorded {} at step {}", note_to_name(note), self.cursor_row - 1);
+                self.status_type = StatusType::Success;
+                return;
+            }
+        }
+
+        // All slots full
+        self.status_message = "Step full - cannot record more notes".to_string();
+        self.status_type = StatusType::Error;
     }
 
     pub fn render(&mut self, f: &mut Frame) {
@@ -180,17 +225,9 @@ impl TrackerApp {
             ])
             .split(inner_area);
 
-        // === First Line: Pattern name, modified indicator, tempo, effect mode ===
+        // === First Line: Pattern name, modified indicator, tempo ===
         let modified_indicator = if self.modified { " [+]" } else { "" };
 
-        let effect_mode_name = match self.effect_mode {
-            0 => "Granular",
-            32 => "Shimmer",
-            64 => "Glitch",
-            _ => "Clouds",
-        };
-
-        let freeze_indicator = if self.freeze { " 🔒" } else { "" };
 
         let first_line = Line::from(vec![
             Span::styled(" ♪ ", Style::default().fg(Color::Magenta)),
@@ -209,22 +246,12 @@ impl TrackerApp {
                 format!("{} BPM", pattern.tempo),
                 Style::default().fg(Color::Cyan)
             ),
-            Span::raw("          "),
-            Span::styled("FX: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                effect_mode_name,
-                Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
-            ),
-            Span::styled(
-                freeze_indicator,
-                Style::default().fg(Color::Yellow)
-            ),
         ]);
 
         let first_paragraph = Paragraph::new(first_line);
         f.render_widget(first_paragraph, rows[0]);
 
-        // === Second Line: Playback status and effect parameters ===
+        // === Second Line: Playback status ===
         let (status_icon, status_text, status_color) = if transport_state.playing {
             ("▶", "PLAYING", Color::Green)
         } else {
@@ -243,15 +270,6 @@ impl TrackerApp {
                 Style::default()
                     .fg(status_color)
                     .add_modifier(Modifier::BOLD)
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!("D:{:3} S:{:3} M:{:3} F:{:3}",
-                    self.cc_density,
-                    self.cc_size,
-                    self.cc_mix,
-                    self.cc_feedback),
-                Style::default().fg(Color::Yellow)
             ),
         ]);
 
@@ -463,6 +481,13 @@ impl TrackerApp {
                 Span::styled("Mode: ", Style::default().fg(Color::DarkGray)),
                 Span::styled(mode_str, Style::default().fg(Color::Yellow)),
             ]),
+            Line::from(vec![
+                Span::styled("Record: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    if self.record_mode { "ON" } else { "OFF" },
+                    Style::default().fg(if self.record_mode { Color::Red } else { Color::Gray })
+                ),
+            ]),
         ];
 
         let info_panel = Paragraph::new(lines)
@@ -494,6 +519,7 @@ impl TrackerApp {
                 Line::from(Span::styled("Other", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
                 Line::from("t/T: Tempo ±10"),
                 Line::from("Q/W: Octave dn/up"),
+                Line::from("Shift+R: MIDI rec"),
                 Line::from(":w: Save"),
                 Line::from(":q: Quit"),
             ],
@@ -608,22 +634,11 @@ impl TrackerApp {
             String::new()
         };
 
-        let mode_name = match self.effect_mode {
-            0 => "Granular",
-            32 => "Shimmer",
-            64 => "Glitch",
-            _ => "Clouds",
-        };
-
-        let freeze_str = if self.freeze { "Freeze" } else { "" };
-        let freeze_display = if self.freeze { format!(" │ {}", freeze_str) } else { String::new() };
 
         let stats_text = format!(
-            " Col: {} │ Oct: {} │ Mode: {}{}{}",
+            " Col: {} │ Oct: {}{}",
             col_name,
             self.current_octave,
-            mode_name,
-            freeze_display,
             clipboard_info
         );
 
@@ -639,7 +654,7 @@ impl TrackerApp {
                 "NORMAL",
                 Color::Blue,
                 " hjkl=Nav │ i/Space=Adjust │ Enter=Play │ v=Select │ x/X=Row │ y=Yank │ d=Del │ p=Paste
- c=Clear │ +/-=±Val │ t/T=Tempo │ Q/W=Oct │ uiop=FX │ f=Freeze │ Tab=Mode │ :w/:q"
+ c=Clear │ +/-=±Val │ t/T=Tempo │ Q/W=Oct │ :w/:q"
             ),
             TrackerMode::Select => (
                 "SELECT",
@@ -886,23 +901,11 @@ impl TrackerApp {
             }
 
             // Adjust (context-aware: cell value in matrix, effect parameter elsewhere)
-            KeyCode::Char('=') => {
-                if self.cursor_col < 4 {
-                    // In note columns: adjust note
-                    self.adjust_value(1);
-                } else {
-                    // In other columns: adjust selected effect
-                    self.adjust_effect(10);
-                }
+            KeyCode::Char('=') | KeyCode::Char('+') => {
+                self.adjust_value(1);
             }
-            KeyCode::Char('-') => {
-                if self.cursor_col < 4 {
-                    // In note columns: adjust note
-                    self.adjust_value(-1);
-                } else {
-                    // In other columns: adjust selected effect
-                    self.adjust_effect(-10);
-                }
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                self.adjust_value(-1);
             }
             KeyCode::Char('+') => {
                 self.adjust_value(1);
@@ -935,57 +938,17 @@ impl TrackerApp {
                 self.transport.set_tempo(pattern.tempo);
             }
 
-            // Select which CC to control (right hand top row - easy!)
-            KeyCode::Char('u') => {
-                self.selected_cc = 1;
-                self.status_message = format!("Selected: Density (current: {})", self.cc_density);
-                self.status_type = StatusType::Info;
-            }
-            KeyCode::Char('i') => {
-                self.selected_cc = 2;
-                self.status_message = format!("Selected: Grain Size (current: {})", self.cc_size);
-                self.status_type = StatusType::Info;
-            }
-            KeyCode::Char('o') => {
-                self.selected_cc = 3;
-                self.status_message = format!("Selected: Mix (current: {})", self.cc_mix);
-                self.status_type = StatusType::Info;
-            }
-            KeyCode::Char('p') if !key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.selected_cc = 4;
-                self.status_message = format!("Selected: Feedback (current: {})", self.cc_feedback);
-                self.status_type = StatusType::Info;
-            }
 
-            KeyCode::Char('f') => {
-                self.freeze = !self.freeze;
-                let _ = self.midi_tx.send(MidiMessage::ControlChange {
-                    controller: 64,
-                    value: if self.freeze { 127 } else { 0 },
-                });
-                self.status_message = format!("Freeze: {}", if self.freeze { "ON" } else { "OFF" });
-                self.status_type = StatusType::Success;
-            }
-            KeyCode::Tab => {
-                // Cycle through modes
-                self.effect_mode = match self.effect_mode {
-                    0 => 32,
-                    32 => 64,
-                    64 => 96,
-                    _ => 0,
+            // MIDI Record mode toggle (Shift+R to avoid conflict with note entry)
+            KeyCode::Char('R') if key.modifiers.contains(KeyModifiers::SHIFT) && self.mode != TrackerMode::Adjust => {
+                self.record_mode = !self.record_mode;
+                let status = if self.record_mode { "ON" } else { "OFF" };
+                self.status_message = format!("MIDI Record: {}", status);
+                self.status_type = if self.record_mode {
+                    StatusType::Success
+                } else {
+                    StatusType::Info
                 };
-                let mode_name = match self.effect_mode {
-                    0 => "Granular",
-                    32 => "Shimmer",
-                    64 => "Glitch",
-                    _ => "Clouds",
-                };
-                let _ = self.midi_tx.send(MidiMessage::ControlChange {
-                    controller: 70,
-                    value: self.effect_mode,
-                });
-                self.status_message = format!("Mode: {}", mode_name);
-                self.status_type = StatusType::Success;
             }
 
             _ => {}
@@ -1183,26 +1146,6 @@ impl TrackerApp {
         }
     }
 
-    fn adjust_effect(&mut self, delta: i32) {
-        let (controller, current_value, param_name) = match self.selected_cc {
-            1 => (1, &mut self.cc_density, "Density"),
-            2 => (2, &mut self.cc_size, "Grain Size"),
-            3 => (3, &mut self.cc_mix, "Mix"),
-            4 => (4, &mut self.cc_feedback, "Feedback"),
-            _ => return,
-        };
-
-        let new_value = (*current_value as i32 + delta).clamp(0, 127) as u8;
-        *current_value = new_value;
-
-        let _ = self.midi_tx.send(MidiMessage::ControlChange {
-            controller,
-            value: new_value,
-        });
-
-        self.status_message = format!("{}: {}", param_name, new_value);
-        self.status_type = StatusType::Info;
-    }
 
     fn adjust_value_fine(&mut self, delta: i32) {
         let mut pattern = self.pattern.write();
@@ -1301,12 +1244,18 @@ impl TrackerApp {
             }
         }
 
+        let rows = copied.len();
+        let cols = if rows > 0 { copied[0].len() } else { 0 };
         self.clipboard = Some(copied);
+        self.status_message = format!("Yanked {}x{} cells", cols, rows);
+        self.status_type = StatusType::Success;
     }
 
     fn delete_selection(&mut self) {
         self.yank_selection();
         self.clear_selection();
+        self.status_message = format!("Deleted (in clipboard)");
+        self.status_type = StatusType::Success;
     }
 
     fn clear_selection(&mut self) {
@@ -1353,7 +1302,11 @@ impl TrackerApp {
             }
 
             self.modified = true;
-            self.status_message.clear();
+            self.status_message = format!("Pasted at row {}, col {}", paste_row, paste_col);
+            self.status_type = StatusType::Success;
+        } else {
+            self.status_message = "Nothing to paste (clipboard empty)".to_string();
+            self.status_type = StatusType::Error;
         }
     }
 
