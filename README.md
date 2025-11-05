@@ -27,40 +27,44 @@ The tracker will auto-connect to any MIDI device with "Microcosm", "Synth", "Gra
 
 ## Keybindings (Helix-style)
 
-### Navigation
+### Navigation (Right Hand)
 - `h/j/k/l` - Move cursor left/down/up/right through matrix
-- `q/w` - Octave down/up
+- `Shift+Q/W` - Octave down/up
 - `ESC` - Collapse selection to cursor
 
 ### Selection (Visual by Default)
-- `v` - Toggle select mode (movements extend selection)
-- `x` - Select entire row (all columns)
-- `;` - Collapse selection to single cell
+- `Shift+V` - Toggle select mode (movements extend selection)
+- `Shift+X` - Select entire row (all columns)
+- `;` or `ESC` - Collapse selection to single cell
 
-### Editing (No Number Keys!)
-- **Letter keys for notes** (in note columns):
-  - `a s e r f g u i o` = C D E F G A B C(octave)
-  - Arranged like piano keys for easy playing
-- `+/-` - Adjust value in current cell (note±semitone, velocity±10, etc)
-- `c` - Clear selection
+### Editing (M8-Style Note Entry - Left Hand)
+- **Left hand home row**: `a s d f g` = C D E F G
+- **Extended left**: `z x c v` = A B C(octave) D(octave)
+- **Sharps (row above)**: `w e r t y` = C# D# F# G# A#
+- **Context-aware**: Only active in note columns (0-3), won't interfere with navigation
+- **Auto-advance**: Moves to next row after entering note
+- **Octave**: `Shift+Q/W` for octave down/up (works in any column)
+- `+/-` - Adjust value in current cell (±semitone, ±10, etc)
+- `Shift+C` - Clear selection
 
-### Copy/Paste
-- `y` - Yank (copy) selection rectangle
-- `d` - Delete selection (yanks to clipboard first)
-- `p` - Paste clipboard at cursor
+### Copy/Paste (Shift Keys to Avoid Note Conflicts)
+- `Shift+Y` - Yank (copy) selection/cursor
+- `Shift+D` - Delete selection/cursor (yanks to clipboard first)
+- `Shift+P` - Paste clipboard at cursor
+- `Shift+C` - Clear selection
 
 ### Playback
 - `Space` - Play/Stop sequencer
 - `t/T` - Tempo down/up (±10 BPM)
 
-### Effects (Microcosm Controls - No Numbers!)
+### Effects (Microcosm Controls)
 - **Shift+D** - Select Density parameter
 - **Shift+S** - Select Grain Size parameter
 - **Shift+M** - Select Mix parameter (dry/wet)
 - **Shift+B** - Select Feedback parameter
 - `[/]` - Decrease/increase selected effect (±10)
 - `f` - Toggle Freeze
-- `z` - Cycle effect mode (Granular→Shimmer→Glitch→Clouds)
+- `Tab` - Cycle effect mode (Granular→Shimmer→Glitch→Clouds)
 
 ### Commands
 - `:w` - Save pattern
@@ -81,15 +85,15 @@ The tracker will auto-connect to any MIDI device with "Microcosm", "Synth", "Gra
 
 ## Example Workflow
 
-**Build a chord progression:**
+**Build a chord progression (M8-style):**
 ```
-a e g        → Enter C major (C-E-G) in Note1-3, auto-advances
-k            → Back to row 0
+z c b        → Enter C major (C-E-G) in Note1-3, auto-advances
+k k k        → Back to row 0
 l            → Move to Note2 column
-j j          → Navigate down while in Note2 column
-r            → Add F note to row 2
+j j          → Navigate down rows in Note2 column
+v            → Add F note to row 2
 l            → Move to Note3
-u            → Add A (now F major chord!)
+n            → Add A (now F major chord!)
 ```
 
 **Copy and rearrange:**

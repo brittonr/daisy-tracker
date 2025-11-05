@@ -30,6 +30,7 @@ fn note_to_name(note: u8) -> String {
 enum TrackerMode {
     Normal,
     Select,
+    Adjust,     // Like Helix insert - hjkl adjusts values
     Command,
 }
 
@@ -146,6 +147,7 @@ impl TrackerApp {
         let mode_str = match self.mode {
             TrackerMode::Normal => "",
             TrackerMode::Select => "[SELECT]",
+            TrackerMode::Adjust => "[ADJUST]",
             TrackerMode::Command => "[COMMAND]",
         };
 
@@ -361,8 +363,8 @@ impl TrackerApp {
 
             format!(
                 "Col: {} | Oct: {} | {}\n\
-                FX: {} {} {} {} | f=Freeze[{}] z=Mode[{}]\n\
-                h/j/k/l=Nav | aserfguio=CDEFGABC | []=Adj D/S/M/B=SelFX | v/x/ESC y/d/p :q",
+                FX: {} {} {} {} | f=Freeze[{}] Tab=Mode[{}]\n\
+                hjkl=Nav i=Adjust Space=InsC | asdfgzxcv werty=Notes♯ | uiop=SelFX | y x/d p | V/ESC Tab :q",
                 match self.cursor_col {
                     0 => "Note1",
                     1 => "Note2",
@@ -405,6 +407,32 @@ impl TrackerApp {
         }
 
         // Normal mode handling
+        // Note: Check note entry FIRST (cursor_col priority)
+        match (self.cursor_col < 4, key.code) {
+            // === NOTE ENTRY (M8-style, left hand home row) ===
+            // Left hand home row (white keys): A S D F G
+            (true, KeyCode::Char('a')) => self.enter_note(0),  // C
+            (true, KeyCode::Char('s')) => self.enter_note(2),  // D
+            (true, KeyCode::Char('d')) => self.enter_note(4),  // E
+            (true, KeyCode::Char('f')) => self.enter_note(5),  // F
+            (true, KeyCode::Char('g')) => self.enter_note(7),  // G
+            (true, KeyCode::Char('z')) => self.enter_note(9),  // A
+            (true, KeyCode::Char('x')) => self.enter_note(11), // B
+            (true, KeyCode::Char('c')) => self.enter_note(12), // C (octave)
+            (true, KeyCode::Char('v')) => self.enter_note(14), // D (octave)
+
+            // Sharps (row above): W E / T Y
+            (true, KeyCode::Char('w')) => self.enter_note(1),  // C#
+            (true, KeyCode::Char('e')) => self.enter_note(3),  // D#
+            (true, KeyCode::Char('r')) => self.enter_note(6),  // F#
+            (true, KeyCode::Char('t')) => self.enter_note(8),  // G#
+            (true, KeyCode::Char('y')) => self.enter_note(10), // A#
+
+            // === COMMANDS (all columns) ===
+            _ => {}
+        }
+
+        // Now handle other commands (note keys won't conflict)
         match key.code {
             // Enter command mode
             KeyCode::Char(':') if !matches!(key.modifiers, KeyModifiers::SHIFT) => {
@@ -413,7 +441,7 @@ impl TrackerApp {
                 self.status_message.clear();
             }
 
-            // ESC - collapse selection (Helix standard)
+            // ESC - collapse selection AND exit adjust mode (Helix standard)
             KeyCode::Esc => {
                 self.selection_start_row = self.cursor_row;
                 self.selection_end_row = self.cursor_row;
@@ -422,13 +450,20 @@ impl TrackerApp {
                 self.mode = TrackerMode::Normal;
             }
 
+            // Enter adjust mode (like Helix insert)
+            KeyCode::Char('i') if self.mode != TrackerMode::Adjust => {
+                self.mode = TrackerMode::Adjust;
+                self.status_message = "ADJUST: j/k=±1 h/l=±10 (no navigation) ESC=exit".to_string();
+                self.status_type = StatusType::Info;
+            }
+
             // Ctrl+C always quits
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Ok(true);
             }
 
-            // Select mode toggle (Helix 'v')
-            KeyCode::Char('v') => {
+            // Select mode toggle (Helix 'V' - shift to avoid note conflict)
+            KeyCode::Char('V') if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.mode = if self.mode == TrackerMode::Select {
                     TrackerMode::Normal
                 } else {
@@ -436,82 +471,151 @@ impl TrackerApp {
                 };
             }
 
-            // Select row (Helix 'x')
-            KeyCode::Char('x') => {
+            // Select row (Helix 'x') - works when NOT in note columns to avoid conflict
+            KeyCode::Char('x') if self.cursor_col >= 4 && self.mode != TrackerMode::Adjust => {
+                self.selection_start_row = self.cursor_row;
+                self.selection_end_row = self.cursor_row;
+                self.selection_start_col = 0;
+                self.selection_end_col = 6;
+            }
+            // Shift+X works anywhere
+            KeyCode::Char('X') if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.selection_start_row = self.cursor_row;
                 self.selection_end_row = self.cursor_row;
                 self.selection_start_col = 0;
                 self.selection_end_col = 6;
             }
 
-            // Collapse selection (Helix ';' - same as ESC but explicit)
-            KeyCode::Char(';') => {
-                self.selection_start_row = self.cursor_row;
-                self.selection_end_row = self.cursor_row;
-                self.selection_start_col = self.cursor_col;
-                self.selection_end_col = self.cursor_col;
-                self.mode = TrackerMode::Normal;
+            // Note: ';' is also used for octave down when in non-note columns
+            // Collapse selection only works in note columns to avoid conflict
+
+            // Navigation (ONLY in Normal/Select - not in Adjust)
+            KeyCode::Char('h') if self.mode != TrackerMode::Adjust => {
+                self.move_cursor_left();
+            }
+            KeyCode::Char('l') if self.mode != TrackerMode::Adjust => {
+                self.move_cursor_right();
+            }
+            KeyCode::Char('j') if self.mode != TrackerMode::Adjust => {
+                self.move_cursor_down();
+            }
+            KeyCode::Char('k') if self.mode != TrackerMode::Adjust => {
+                self.move_cursor_up();
             }
 
-            // Navigation
-            KeyCode::Char('h') => self.move_cursor_left(),
-            KeyCode::Char('l') => self.move_cursor_right(),
-            KeyCode::Char('j') => self.move_cursor_down(),
-            KeyCode::Char('k') => self.move_cursor_up(),
+            // Adjustment (ONLY in Adjust mode - no navigation!)
+            KeyCode::Char('j') if self.mode == TrackerMode::Adjust => {
+                self.adjust_value_fine(-1);   // j = down by 1
+            }
+            KeyCode::Char('k') if self.mode == TrackerMode::Adjust => {
+                self.adjust_value_fine(1);    // k = up by 1
+            }
+            KeyCode::Char('h') if self.mode == TrackerMode::Adjust => {
+                self.adjust_value_fine(-10);  // h = down by 10
+            }
+            KeyCode::Char('l') if self.mode == TrackerMode::Adjust => {
+                self.adjust_value_fine(10);   // l = up by 10
+            }
 
-            // Playback
+            // Space: Toggle adjust mode, or insert note
+            KeyCode::Char(' ') if self.cursor_col < 4 => {
+                if self.mode == TrackerMode::Adjust {
+                    // Exit adjust mode
+                    self.mode = TrackerMode::Normal;
+                    self.status_message.clear();
+                } else {
+                    let pattern = self.pattern.read();
+                    let current_note = pattern.steps[self.cursor_row].notes[self.cursor_col];
+
+                    if current_note == 0 {
+                        // Empty cell: insert C
+                        drop(pattern);
+                        self.enter_note(0);
+                    } else {
+                        // Note exists: enter adjust mode
+                        drop(pattern);
+                        self.mode = TrackerMode::Adjust;
+                        self.status_message = "ADJUST: j/k=±1 h/l=±10 Space/ESC=exit".to_string();
+                        self.status_type = StatusType::Info;
+                    }
+                }
+            }
+            // Space in other columns: toggle playback
             KeyCode::Char(' ') => {
                 self.transport.toggle();
             }
 
-            // Yank (copy)
-            KeyCode::Char('y') => {
+            // Yank (copy) - always works, no conflicts with 'y'
+            KeyCode::Char('y') if self.mode != TrackerMode::Adjust => {
                 self.yank_selection();
             }
 
-            // Delete (cut)
-            KeyCode::Char('d') => {
+            // Delete (cut) - Helix 'd' works when NOT in note columns
+            KeyCode::Char('d') if self.cursor_col >= 4 && self.mode != TrackerMode::Adjust => {
+                self.delete_selection();
+            }
+            // Shift+D works anywhere
+            KeyCode::Char('D') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.delete_selection();
+            }
+            // Delete/Backspace keys work anywhere
+            KeyCode::Delete | KeyCode::Backspace => {
                 self.delete_selection();
             }
 
-            // Paste
-            KeyCode::Char('p') => {
-                self.paste_clipboard(false);
+            // Paste - avoid 'p' conflict: use Shift+P OR just in note columns
+            KeyCode::Char('p') if self.cursor_col < 4 && self.mode != TrackerMode::Adjust => {
+                if let Some(_) = self.clipboard {
+                    self.paste_clipboard(false);
+                }
             }
-            KeyCode::Char('P') => {
-                self.paste_clipboard(true);
+            KeyCode::Char('P') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                if let Some(_) = self.clipboard {
+                    self.paste_clipboard(false);
+                }
             }
 
-            // Clear
-            KeyCode::Char('c') if self.mode == TrackerMode::Normal => {
+            // Clear (only when NOT in note column to avoid conflict with 'c'=E)
+            KeyCode::Char('C') if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.clear_selection();
             }
 
-            // Note entry (letter keys for C major scale - no numbers!)
-            // a s d f g (lower row) = C D E F G (like piano white keys)
-            KeyCode::Char('a') if self.cursor_col < 4 => self.enter_note(0),  // C
-            KeyCode::Char('s') if self.cursor_col < 4 => self.enter_note(2),  // D
-            KeyCode::Char('e') if self.cursor_col < 4 => self.enter_note(4),  // E
-            KeyCode::Char('r') if self.cursor_col < 4 => self.enter_note(5),  // F
-            KeyCode::Char('g') if self.cursor_col < 4 => self.enter_note(7),  // G
-            KeyCode::Char('u') if self.cursor_col < 4 => self.enter_note(9),  // A
-            KeyCode::Char('i') if self.cursor_col < 4 => self.enter_note(11), // B
-            KeyCode::Char('o') if self.cursor_col < 4 => self.enter_note(12), // C (octave)
-
-            // Adjust value
-            KeyCode::Char('+') | KeyCode::Char('=') => {
+            // Adjust (context-aware: cell value in matrix, effect parameter elsewhere)
+            KeyCode::Char('=') => {
+                if self.cursor_col < 4 {
+                    // In note columns: adjust note
+                    self.adjust_value(1);
+                } else {
+                    // In other columns: adjust selected effect
+                    self.adjust_effect(10);
+                }
+            }
+            KeyCode::Char('-') => {
+                if self.cursor_col < 4 {
+                    // In note columns: adjust note
+                    self.adjust_value(-1);
+                } else {
+                    // In other columns: adjust selected effect
+                    self.adjust_effect(-10);
+                }
+            }
+            KeyCode::Char('+') => {
                 self.adjust_value(1);
             }
-            KeyCode::Char('-') | KeyCode::Char('_') => {
+            KeyCode::Char('_') => {
                 self.adjust_value(-1);
             }
 
-            // Octave
-            KeyCode::Char('q') => {
+            // Octave (right hand bottom - , and . when NOT entering notes)
+            KeyCode::Char(',') if self.cursor_col >= 4 => {
                 self.current_octave = self.current_octave.saturating_sub(1).max(1);
+                self.status_message = format!("Octave: {}", self.current_octave);
+                self.status_type = StatusType::Info;
             }
-            KeyCode::Char('w') => {
+            KeyCode::Char('.') if self.cursor_col >= 4 => {
                 self.current_octave = self.current_octave.saturating_add(1).min(7);
+                self.status_message = format!("Octave: {}", self.current_octave);
+                self.status_type = StatusType::Info;
             }
 
             // Tempo
@@ -526,33 +630,33 @@ impl TrackerApp {
                 self.transport.set_tempo(pattern.tempo);
             }
 
-            // Select which CC to control (letter keys - no numbers!)
-            KeyCode::Char('D') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            // Select which CC to control (right hand top row - easy!)
+            KeyCode::Char('u') => {
                 self.selected_cc = 1;
                 self.status_message = format!("Selected: Density (current: {})", self.cc_density);
                 self.status_type = StatusType::Info;
             }
-            KeyCode::Char('S') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Char('i') => {
                 self.selected_cc = 2;
                 self.status_message = format!("Selected: Grain Size (current: {})", self.cc_size);
                 self.status_type = StatusType::Info;
             }
-            KeyCode::Char('M') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Char('o') => {
                 self.selected_cc = 3;
                 self.status_message = format!("Selected: Mix (current: {})", self.cc_mix);
                 self.status_type = StatusType::Info;
             }
-            KeyCode::Char('B') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Char('p') if !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.selected_cc = 4;
                 self.status_message = format!("Selected: Feedback (current: {})", self.cc_feedback);
                 self.status_type = StatusType::Info;
             }
 
-            // Adjust selected effect parameter (no Shift required!)
-            KeyCode::Char('[') => {
+            // Adjust selected effect (right hand - super easy!)
+            KeyCode::Char('-') if self.cursor_col >= 4 => {
                 self.adjust_effect(-10);
             }
-            KeyCode::Char(']') => {
+            KeyCode::Char('=') => {
                 self.adjust_effect(10);
             }
             KeyCode::Char('f') => {
@@ -564,8 +668,8 @@ impl TrackerApp {
                 self.status_message = format!("Freeze: {}", if self.freeze { "ON" } else { "OFF" });
                 self.status_type = StatusType::Success;
             }
-            KeyCode::Char('z') => {
-                // Cycle through modes: 0 -> 32 -> 64 -> 96 -> 0
+            KeyCode::Tab => {
+                // Cycle through modes
                 self.effect_mode = match self.effect_mode {
                     0 => 32,
                     32 => 64,
@@ -713,6 +817,11 @@ impl TrackerApp {
             self.selection_start_col = self.cursor_col;
         } else {
             self.cursor_col = self.cursor_col.saturating_sub(1);
+            // Selection follows cursor
+            self.selection_start_col = self.cursor_col;
+            self.selection_end_col = self.cursor_col;
+            self.selection_start_row = self.cursor_row;
+            self.selection_end_row = self.cursor_row;
         }
     }
 
@@ -722,6 +831,11 @@ impl TrackerApp {
             self.selection_end_col = self.cursor_col;
         } else {
             self.cursor_col = (self.cursor_col + 1).min(6);
+            // Selection follows cursor
+            self.selection_start_col = self.cursor_col;
+            self.selection_end_col = self.cursor_col;
+            self.selection_start_row = self.cursor_row;
+            self.selection_end_row = self.cursor_row;
         }
     }
 
@@ -732,6 +846,11 @@ impl TrackerApp {
             self.selection_end_row = self.cursor_row;
         } else {
             self.cursor_row = (self.cursor_row + 1).min(pattern_len - 1);
+            // Selection follows cursor
+            self.selection_start_row = self.cursor_row;
+            self.selection_end_row = self.cursor_row;
+            self.selection_start_col = self.cursor_col;
+            self.selection_end_col = self.cursor_col;
         }
     }
 
@@ -741,6 +860,11 @@ impl TrackerApp {
             self.selection_start_row = self.cursor_row;
         } else {
             self.cursor_row = self.cursor_row.saturating_sub(1);
+            // Selection follows cursor
+            self.selection_start_row = self.cursor_row;
+            self.selection_end_row = self.cursor_row;
+            self.selection_start_col = self.cursor_col;
+            self.selection_end_col = self.cursor_col;
         }
     }
 
@@ -782,7 +906,7 @@ impl TrackerApp {
         self.status_type = StatusType::Info;
     }
 
-    fn adjust_value(&mut self, delta: i32) {
+    fn adjust_value_fine(&mut self, delta: i32) {
         let mut pattern = self.pattern.write();
         let step = &mut pattern.steps[self.cursor_row];
 
@@ -796,7 +920,50 @@ impl TrackerApp {
                 }
             }
             4 => {
-                // Adjust velocity
+                // Adjust velocity by 1
+                step.velocity = ((step.velocity as i32 + delta).clamp(10, 127)) as u8;
+                self.modified = true;
+            }
+            5 => {
+                // Cycle duration
+                if delta > 0 {
+                    step.duration = step.duration.next();
+                } else if delta < 0 {
+                    // Cycle backwards
+                    step.duration = match step.duration {
+                        NoteDuration::Eighth => NoteDuration::Whole,
+                        NoteDuration::Quarter => NoteDuration::Eighth,
+                        NoteDuration::Half => NoteDuration::Quarter,
+                        NoteDuration::Whole => NoteDuration::Half,
+                    };
+                }
+                self.modified = true;
+            }
+            6 => {
+                // Adjust FX by 1
+                step.fx_param = ((step.fx_param as i32 + delta).clamp(0, 127)) as u8;
+                self.modified = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn adjust_value(&mut self, delta: i32) {
+        // Coarse adjustment (for ±/= keys)
+        let mut pattern = self.pattern.write();
+        let step = &mut pattern.steps[self.cursor_row];
+
+        match self.cursor_col {
+            0..=3 => {
+                // Adjust note by semitone
+                let current = step.notes[self.cursor_col];
+                if current > 0 {
+                    step.notes[self.cursor_col] = ((current as i32 + delta).clamp(1, 127)) as u8;
+                    self.modified = true;
+                }
+            }
+            4 => {
+                // Adjust velocity by 10
                 step.velocity = ((step.velocity as i32 + delta * 10).clamp(10, 127)) as u8;
                 self.modified = true;
             }
@@ -808,7 +975,7 @@ impl TrackerApp {
                 self.modified = true;
             }
             6 => {
-                // Adjust FX
+                // Adjust FX by 10
                 step.fx_param = ((step.fx_param as i32 + delta * 10).clamp(0, 127)) as u8;
                 self.modified = true;
             }
