@@ -7,7 +7,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Gauge, Table},
     Frame,
 };
 use anyhow::Result;
@@ -125,37 +125,63 @@ impl TrackerApp {
     }
 
     pub fn render(&mut self, f: &mut Frame) {
-        let chunks = Layout::default()
+        // Main vertical layout: header, main area, footer
+        let vertical_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),  // Header
-                Constraint::Min(0),     // Matrix
-                Constraint::Length(10), // Help/Status
+                Constraint::Length(6),  // Header (with progress bar)
+                Constraint::Min(0),     // Main area (with panels)
+                Constraint::Length(10), // Footer/help
             ])
             .split(f.area());
 
-        self.render_header(f, chunks[0]);
-        self.render_matrix(f, chunks[1]);
-        self.render_footer(f, chunks[2]);
+        // Horizontal layout for main area: left panel, matrix, right panel
+        let horizontal_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(20), // Left info panel
+                Constraint::Min(0),     // Matrix (center)
+                Constraint::Length(25), // Right help panel
+            ])
+            .split(vertical_chunks[1]);
+
+        self.render_header(f, vertical_chunks[0]);
+        self.render_info_panel(f, horizontal_chunks[0]);
+        self.render_matrix(f, horizontal_chunks[1]);
+        self.render_help_panel(f, horizontal_chunks[2]);
+        self.render_footer(f, vertical_chunks[2]);
     }
 
     fn render_header(&self, f: &mut Frame, area: Rect) {
         let pattern = self.pattern.read();
         let transport_state = self.transport.get_state();
 
-        let modified_mark = if self.modified { "[+] " } else { "    " };
-        let mode_str = match self.mode {
-            TrackerMode::Normal => "",
-            TrackerMode::Select => "[SELECT]",
-            TrackerMode::Adjust => "[ADJUST]",
-            TrackerMode::Command => "[COMMAND]",
-        };
+        // Create outer block with title
+        let outer_block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(
+                " Daisy Tracker ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            ))
+            .style(Style::default().bg(Color::Black));
 
-        let status = if transport_state.playing {
-            "▶ PLAYING"
-        } else {
-            "⏸ STOPPED"
-        };
+        let inner_area = outer_block.inner(area);
+        f.render_widget(outer_block, area);
+
+        // Split inner area into 3 rows: info line 1, info line 2, progress bar
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),  // First info line
+                Constraint::Length(1),  // Second info line
+                Constraint::Min(1),     // Progress bar
+            ])
+            .split(inner_area);
+
+        // === First Line: Pattern name, modified indicator, tempo, effect mode ===
+        let modified_indicator = if self.modified { " [+]" } else { "" };
 
         let effect_mode_name = match self.effect_mode {
             0 => "Granular",
@@ -164,26 +190,91 @@ impl TrackerApp {
             _ => "Clouds",
         };
 
-        let freeze_indicator = if self.freeze { "🔒" } else { "" };
+        let freeze_indicator = if self.freeze { " 🔒" } else { "" };
 
-        let header_text = format!(
-            "{}{}.toml | {} BPM | {} | Step {}/{} | {} Mix:{} {}",
-            modified_mark,
-            pattern.name,
-            pattern.tempo,
-            status,
-            transport_state.current_step + 1,
-            pattern.len(),
-            effect_mode_name,
-            self.cc_mix,
-            freeze_indicator
-        );
+        let first_line = Line::from(vec![
+            Span::styled(" ♪ ", Style::default().fg(Color::Magenta)),
+            Span::styled(
+                format!("{}.toml", pattern.name),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            ),
+            Span::styled(
+                modified_indicator,
+                Style::default().fg(Color::Yellow)
+            ),
+            Span::raw("          "),
+            Span::styled(
+                format!("{} BPM", pattern.tempo),
+                Style::default().fg(Color::Cyan)
+            ),
+            Span::raw("          "),
+            Span::styled("FX: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                effect_mode_name,
+                Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+            ),
+            Span::styled(
+                freeze_indicator,
+                Style::default().fg(Color::Yellow)
+            ),
+        ]);
 
-        let header = Paragraph::new(header_text)
-            .style(Style::default().fg(Color::Cyan))
-            .block(Block::default().borders(Borders::ALL).title("Daisy Tracker"));
+        let first_paragraph = Paragraph::new(first_line);
+        f.render_widget(first_paragraph, rows[0]);
 
-        f.render_widget(header, area);
+        // === Second Line: Playback status and effect parameters ===
+        let (status_icon, status_text, status_color) = if transport_state.playing {
+            ("▶", "PLAYING", Color::Green)
+        } else {
+            ("⏸", "STOPPED", Color::DarkGray)
+        };
+
+        let second_line = Line::from(vec![
+            Span::styled(
+                format!(" {} ", status_icon),
+                Style::default()
+                    .fg(status_color)
+                    .add_modifier(Modifier::BOLD)
+            ),
+            Span::styled(
+                status_text,
+                Style::default()
+                    .fg(status_color)
+                    .add_modifier(Modifier::BOLD)
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("D:{:3} S:{:3} M:{:3} F:{:3}",
+                    self.cc_density,
+                    self.cc_size,
+                    self.cc_mix,
+                    self.cc_feedback),
+                Style::default().fg(Color::Yellow)
+            ),
+        ]);
+
+        let second_paragraph = Paragraph::new(second_line);
+        f.render_widget(second_paragraph, rows[1]);
+
+        // === Third Line: Progress bar ===
+        let current_step = transport_state.current_step + 1;
+        let total_steps = pattern.len();
+        let progress_ratio = current_step as f64 / total_steps as f64;
+
+        let gauge_color = if transport_state.playing {
+            Color::Green
+        } else {
+            Color::DarkGray
+        };
+
+        let gauge = Gauge::default()
+            .gauge_style(Style::default().fg(gauge_color).bg(Color::Black))
+            .ratio(progress_ratio)
+            .label(format!(" {:02}/{:02} ", current_step, total_steps));
+
+        f.render_widget(gauge, rows[2]);
     }
 
     fn render_matrix(&mut self, f: &mut Frame, area: Rect) {
@@ -313,90 +404,271 @@ impl TrackerApp {
         row >= row_start && row <= row_end && col >= col_start && col <= col_end
     }
 
-    fn render_footer(&self, f: &mut Frame, area: Rect) {
-        let footer_text = if self.mode == TrackerMode::Command {
-            format!(":{}_", self.command_buffer)
-        } else if !self.status_message.is_empty() {
-            let prefix = match self.status_type {
-                StatusType::Success => "✓",
-                StatusType::Error => "✗",
-                StatusType::Info => "ℹ",
-            };
-            format!("{} {}", prefix, self.status_message)
+    fn render_info_panel(&self, f: &mut Frame, area: Rect) {
+        let pattern = self.pattern.read();
+        let transport_state = self.transport.get_state();
+
+        let status_symbol = if transport_state.playing {
+            "▶"
         } else {
-            let clipboard_info = if let Some(ref clip) = self.clipboard {
-                format!("📋 {}×{}", clip[0].len(), clip.len())
-            } else {
-                String::new()
-            };
-
-            let mode_name = match self.effect_mode {
-                0 => "Granular",
-                32 => "Shimmer",
-                64 => "Glitch",
-                _ => "Clouds",
-            };
-
-            let freeze_str = if self.freeze { "ON " } else { "OFF" };
-
-            // Highlight selected CC parameter
-            let dens_str = if self.selected_cc == 1 {
-                format!("→Dens[{:3}]", self.cc_density)
-            } else {
-                format!(" Dens[{:3}]", self.cc_density)
-            };
-            let size_str = if self.selected_cc == 2 {
-                format!("→Size[{:3}]", self.cc_size)
-            } else {
-                format!(" Size[{:3}]", self.cc_size)
-            };
-            let mix_str = if self.selected_cc == 3 {
-                format!("→Mix[{:3}]", self.cc_mix)
-            } else {
-                format!(" Mix[{:3}]", self.cc_mix)
-            };
-            let fb_str = if self.selected_cc == 4 {
-                format!("→FB[{:3}]", self.cc_feedback)
-            } else {
-                format!(" FB[{:3}]", self.cc_feedback)
-            };
-
-            format!(
-                "Col: {} | Oct: {} | {}\n\
-                FX: {} {} {} {} | f=Freeze[{}] Tab=Mode[{}]\n\
-                hjkl=Nav i=Adjust Space=InsC | asdfgzxcv werty=Notes♯ | uiop=SelFX | y x/d p | V/ESC Tab :q",
-                match self.cursor_col {
-                    0 => "Note1",
-                    1 => "Note2",
-                    2 => "Note3",
-                    3 => "Note4",
-                    4 => "Vel",
-                    5 => "Dur",
-                    6 => "FX",
-                    _ => "?",
-                },
-                self.current_octave,
-                clipboard_info,
-                dens_str,
-                size_str,
-                mix_str,
-                fb_str,
-                freeze_str,
-                mode_name
-            )
+            "⏸"
         };
 
-        let footer_color = match self.status_type {
-            StatusType::Success => Color::Green,
-            StatusType::Error => Color::Red,
-            StatusType::Info => Color::White,
+        let clipboard_info = if let Some(ref clip) = self.clipboard {
+            format!("{}x{}", clip[0].len(), clip.len())
+        } else {
+            "None".to_string()
         };
 
-        let footer = Paragraph::new(footer_text)
-            .style(Style::default().fg(footer_color))
-            .block(Block::default().borders(Borders::ALL));
+        let mode_str = match self.mode {
+            TrackerMode::Normal => "Normal",
+            TrackerMode::Select => "Select",
+            TrackerMode::Adjust => "Adjust",
+            TrackerMode::Command => "Command",
+        };
 
-        f.render_widget(footer, area);
+        let lines = vec![
+            Line::from(vec![
+                Span::styled("Status: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(format!("{} ", status_symbol), Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    if transport_state.playing { "Playing" } else { "Stopped" },
+                    Style::default().fg(if transport_state.playing { Color::Green } else { Color::Gray })
+                ),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Pattern: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(&pattern.name, Style::default().fg(Color::White)),
+            ]),
+            Line::from(vec![
+                Span::styled("Tempo: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(format!("{} BPM", pattern.tempo), Style::default().fg(Color::White)),
+            ]),
+            Line::from(vec![
+                Span::styled("Steps: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(format!("{}", pattern.len()), Style::default().fg(Color::White)),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Octave: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(format!("{}", self.current_octave), Style::default().fg(Color::White)),
+            ]),
+            Line::from(vec![
+                Span::styled("Clipboard: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(clipboard_info, Style::default().fg(Color::White)),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Mode: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(mode_str, Style::default().fg(Color::Yellow)),
+            ]),
+        ];
+
+        let info_panel = Paragraph::new(lines)
+            .block(Block::default().borders(Borders::ALL).title("Info"));
+
+        f.render_widget(info_panel, area);
+    }
+
+    fn render_help_panel(&self, f: &mut Frame, area: Rect) {
+        let help_lines = match self.mode {
+            TrackerMode::Normal => vec![
+                Line::from(Span::styled("Navigation", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+                Line::from("h/j/k/l: Move cursor"),
+                Line::from(""),
+                Line::from(Span::styled("Modes", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+                Line::from("i: Enter Adjust mode"),
+                Line::from("Space: Adjust + add"),
+                Line::from("       note if empty"),
+                Line::from("v: Select mode"),
+                Line::from("Enter: Play/pause"),
+                Line::from(""),
+                Line::from(Span::styled("Edit", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+                Line::from("+/-: Adjust value"),
+                Line::from("y: Yank (copy)"),
+                Line::from("d: Delete (cut)"),
+                Line::from("p: Paste"),
+                Line::from("c: Clear"),
+                Line::from(""),
+                Line::from(Span::styled("Other", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+                Line::from("t/T: Tempo ±10"),
+                Line::from("Q/W: Octave dn/up"),
+                Line::from(":w: Save"),
+                Line::from(":q: Quit"),
+            ],
+            TrackerMode::Adjust => vec![
+                Line::from(Span::styled("Adjust Mode", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+                Line::from(""),
+                Line::from(Span::styled("Value Adjust:", Style::default().fg(Color::Cyan))),
+                Line::from("j/k: ±1"),
+                Line::from("h/l: ±10"),
+                Line::from(""),
+                Line::from(Span::styled("Note Entry:", Style::default().fg(Color::Cyan))),
+                Line::from("asdfg: C D E F G"),
+                Line::from("zxcv: A B C D"),
+                Line::from("werty: C# D# F# G# A#"),
+                Line::from(""),
+                Line::from("Enter: Play/pause"),
+                Line::from("Space/ESC: Exit"),
+                Line::from(""),
+                Line::from(Span::styled("Note:", Style::default().fg(Color::DarkGray))),
+                Line::from("Navigation disabled"),
+            ],
+            TrackerMode::Select => vec![
+                Line::from(Span::styled("Select Mode", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+                Line::from(""),
+                Line::from("h/j/k/l: Expand"),
+                Line::from("           selection"),
+                Line::from(""),
+                Line::from("y: Yank (copy)"),
+                Line::from("d: Delete (cut)"),
+                Line::from("p: Paste"),
+                Line::from("c: Clear"),
+                Line::from("x: Select/expand row"),
+                Line::from("X: Expand row up"),
+                Line::from(""),
+                Line::from("v: Exit select"),
+                Line::from("ESC: Cancel"),
+            ],
+            TrackerMode::Command => vec![
+                Line::from(Span::styled("Command Mode", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+                Line::from(""),
+                Line::from(":w - Save pattern"),
+                Line::from(":wq - Save & quit"),
+                Line::from(":q - Quit"),
+                Line::from(":q! - Force quit"),
+                Line::from(""),
+                Line::from(":w <name> - Save as"),
+                Line::from(":e <name> - Load"),
+                Line::from(""),
+                Line::from("ESC: Cancel"),
+            ],
+        };
+
+        let help_panel = Paragraph::new(help_lines)
+            .block(Block::default().borders(Borders::ALL).title("Quick Help"));
+
+        f.render_widget(help_panel, area);
+    }
+
+    fn render_footer(&self, f: &mut Frame, area: Rect) {
+        // Split footer into 3 sections: status message, quick stats, mode help
+        let footer_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),  // Status message area
+                Constraint::Length(3),  // Quick stats
+                Constraint::Length(4),  // Mode help
+            ])
+            .split(area);
+
+        // === 1. STATUS MESSAGE AREA ===
+        if self.mode == TrackerMode::Command {
+            // Command mode shows command buffer
+            let command_text = format!(":{}_", self.command_buffer);
+            let command_widget = Paragraph::new(command_text)
+                .style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD))
+                .block(Block::default().borders(Borders::ALL).style(Style::default().fg(Color::Magenta)));
+            f.render_widget(command_widget, footer_chunks[0]);
+        } else if !self.status_message.is_empty() {
+            // Show status message with icon and color
+            let (prefix, color) = match self.status_type {
+                StatusType::Success => ("✓", Color::Green),
+                StatusType::Error => ("✗", Color::Red),
+                StatusType::Info => ("ℹ", Color::Cyan),
+            };
+            let status_text = format!(" {} {}", prefix, self.status_message);
+            let status_widget = Paragraph::new(status_text)
+                .style(Style::default().fg(color).add_modifier(Modifier::BOLD))
+                .block(Block::default().borders(Borders::ALL).style(Style::default().fg(color)));
+            f.render_widget(status_widget, footer_chunks[0]);
+        } else {
+            // Empty status area
+            let empty_widget = Paragraph::new("")
+                .block(Block::default().borders(Borders::ALL).style(Style::default().fg(Color::DarkGray)));
+            f.render_widget(empty_widget, footer_chunks[0]);
+        }
+
+        // === 2. QUICK STATS ===
+        let col_name = match self.cursor_col {
+            0 => "Note1",
+            1 => "Note2",
+            2 => "Note3",
+            3 => "Note4",
+            4 => "Vel",
+            5 => "Dur",
+            6 => "FX",
+            _ => "?",
+        };
+
+        let clipboard_info = if let Some(ref clip) = self.clipboard {
+            format!(" │ Clip: {}×{}", clip[0].len(), clip.len())
+        } else {
+            String::new()
+        };
+
+        let mode_name = match self.effect_mode {
+            0 => "Granular",
+            32 => "Shimmer",
+            64 => "Glitch",
+            _ => "Clouds",
+        };
+
+        let freeze_str = if self.freeze { "Freeze" } else { "" };
+        let freeze_display = if self.freeze { format!(" │ {}", freeze_str) } else { String::new() };
+
+        let stats_text = format!(
+            " Col: {} │ Oct: {} │ Mode: {}{}{}",
+            col_name,
+            self.current_octave,
+            mode_name,
+            freeze_display,
+            clipboard_info
+        );
+
+        let stats_widget = Paragraph::new(stats_text)
+            .style(Style::default().fg(Color::Cyan))
+            .block(Block::default().borders(Borders::ALL).title("Stats"));
+
+        f.render_widget(stats_widget, footer_chunks[1]);
+
+        // === 3. MODE HELP ===
+        let (mode_label, mode_color, help_text) = match self.mode {
+            TrackerMode::Normal => (
+                "NORMAL",
+                Color::Blue,
+                " hjkl=Nav │ i/Space=Adjust │ Enter=Play │ v=Select │ x/X=Row │ y=Yank │ d=Del │ p=Paste
+ c=Clear │ +/-=±Val │ t/T=Tempo │ Q/W=Oct │ uiop=FX │ f=Freeze │ Tab=Mode │ :w/:q"
+            ),
+            TrackerMode::Select => (
+                "SELECT",
+                Color::Cyan,
+                " hjkl=Expand │ x/X=Row dn/up │ y=Yank │ d=Delete │ p=Paste │ c=Clear │ ESC=Cancel"
+            ),
+            TrackerMode::Adjust => (
+                "ADJUST",
+                Color::Yellow,
+                " j/k=±1 │ h/l=±10 │ asdfgzxcv=Notes │ werty=♯ │ Enter=Play │ Space/ESC=Exit
+ (Navigation disabled - use for value adjustment and note entry)"
+            ),
+            TrackerMode::Command => (
+                "COMMAND",
+                Color::Magenta,
+                " :w=Save │ :q=Quit │ :wq=Save&Quit │ :e FILE=Load │ Enter=Execute │ ESC=Cancel"
+            ),
+        };
+
+        let mode_help = format!(" {} {}", mode_label, help_text);
+        let help_widget = Paragraph::new(mode_help)
+            .style(Style::default().fg(Color::White))
+            .block(Block::default()
+                .borders(Borders::ALL)
+                .title("Controls")
+                .style(Style::default().fg(mode_color))
+                .border_style(Style::default().fg(mode_color)));
+
+        f.render_widget(help_widget, footer_chunks[2]);
     }
 
     /// Handle keyboard input - returns true if app should quit
@@ -406,33 +678,8 @@ impl TrackerApp {
             return self.handle_command_key(key);
         }
 
-        // Normal mode handling
-        // Note: Check note entry FIRST (cursor_col priority)
-        match (self.cursor_col < 4, key.code) {
-            // === NOTE ENTRY (M8-style, left hand home row) ===
-            // Left hand home row (white keys): A S D F G
-            (true, KeyCode::Char('a')) => self.enter_note(0),  // C
-            (true, KeyCode::Char('s')) => self.enter_note(2),  // D
-            (true, KeyCode::Char('d')) => self.enter_note(4),  // E
-            (true, KeyCode::Char('f')) => self.enter_note(5),  // F
-            (true, KeyCode::Char('g')) => self.enter_note(7),  // G
-            (true, KeyCode::Char('z')) => self.enter_note(9),  // A
-            (true, KeyCode::Char('x')) => self.enter_note(11), // B
-            (true, KeyCode::Char('c')) => self.enter_note(12), // C (octave)
-            (true, KeyCode::Char('v')) => self.enter_note(14), // D (octave)
-
-            // Sharps (row above): W E / T Y
-            (true, KeyCode::Char('w')) => self.enter_note(1),  // C#
-            (true, KeyCode::Char('e')) => self.enter_note(3),  // D#
-            (true, KeyCode::Char('r')) => self.enter_note(6),  // F#
-            (true, KeyCode::Char('t')) => self.enter_note(8),  // G#
-            (true, KeyCode::Char('y')) => self.enter_note(10), // A#
-
-            // === COMMANDS (all columns) ===
-            _ => {}
-        }
-
-        // Now handle other commands (note keys won't conflict)
+        // HELIX MODEL: Normal mode is for navigation only!
+        // Note entry ONLY in Adjust mode (enter with 'i')
         match key.code {
             // Enter command mode
             KeyCode::Char(':') if !matches!(key.modifiers, KeyModifiers::SHIFT) => {
@@ -462,8 +709,8 @@ impl TrackerApp {
                 return Ok(true);
             }
 
-            // Select mode toggle (Helix 'V' - shift to avoid note conflict)
-            KeyCode::Char('V') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            // Select mode toggle (Helix 'v')
+            KeyCode::Char('v') if self.mode != TrackerMode::Adjust => {
                 self.mode = if self.mode == TrackerMode::Select {
                     TrackerMode::Normal
                 } else {
@@ -471,19 +718,39 @@ impl TrackerApp {
                 };
             }
 
-            // Select row (Helix 'x') - works when NOT in note columns to avoid conflict
-            KeyCode::Char('x') if self.cursor_col >= 4 && self.mode != TrackerMode::Adjust => {
-                self.selection_start_row = self.cursor_row;
-                self.selection_end_row = self.cursor_row;
-                self.selection_start_col = 0;
-                self.selection_end_col = 6;
+            // Select row (Helix 'x') - expands selection downward
+            KeyCode::Char('x') if self.mode != TrackerMode::Adjust => {
+                // Check if we already have a row selection
+                if self.selection_start_col == 0 && self.selection_end_col == 6 {
+                    // Expand selection downward
+                    let pattern_len = self.pattern.read().len();
+                    self.selection_end_row = (self.selection_end_row + 1).min(pattern_len - 1);
+                    self.cursor_row = self.selection_end_row;
+                } else {
+                    // Start new row selection
+                    self.selection_start_row = self.cursor_row;
+                    self.selection_end_row = self.cursor_row;
+                    self.selection_start_col = 0;
+                    self.selection_end_col = 6;
+                }
             }
-            // Shift+X works anywhere
-            KeyCode::Char('X') if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.selection_start_row = self.cursor_row;
-                self.selection_end_row = self.cursor_row;
-                self.selection_start_col = 0;
-                self.selection_end_col = 6;
+
+            // Select row upward (Helix 'X') - expands selection upward
+            KeyCode::Char('X') if key.modifiers.contains(KeyModifiers::SHIFT) && self.mode != TrackerMode::Adjust => {
+                // Check if we already have a row selection
+                if self.selection_start_col == 0 && self.selection_end_col == 6 {
+                    // Expand selection upward
+                    self.selection_start_row = self.selection_start_row.saturating_sub(1);
+                    self.cursor_row = self.selection_start_row;
+                } else {
+                    // Start new row selection with row above
+                    let above_row = self.cursor_row.saturating_sub(1);
+                    self.selection_start_row = above_row;
+                    self.selection_end_row = self.cursor_row;
+                    self.selection_start_col = 0;
+                    self.selection_end_col = 6;
+                    self.cursor_row = above_row;
+                }
             }
 
             // Note: ';' is also used for octave down when in non-note columns
@@ -517,45 +784,88 @@ impl TrackerApp {
                 self.adjust_value_fine(10);   // l = up by 10
             }
 
-            // Space: Toggle adjust mode, or insert note
-            KeyCode::Char(' ') if self.cursor_col < 4 => {
+            // === NOTE ENTRY in Adjust mode (M8-style, left hand home row) ===
+            // Only works in note columns AND Adjust mode (Helix-style)
+            KeyCode::Char('a') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(0);  // C
+            }
+            KeyCode::Char('s') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(2);  // D
+            }
+            KeyCode::Char('d') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(4);  // E
+            }
+            KeyCode::Char('f') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(5);  // F
+            }
+            KeyCode::Char('g') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(7);  // G
+            }
+            KeyCode::Char('z') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(9);  // A
+            }
+            KeyCode::Char('x') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(11); // B
+            }
+            KeyCode::Char('c') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(12); // C (octave)
+            }
+            KeyCode::Char('v') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(14); // D (octave)
+            }
+            // Sharps (row above)
+            KeyCode::Char('w') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(1);  // C#
+            }
+            KeyCode::Char('e') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(3);  // D#
+            }
+            KeyCode::Char('r') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(6);  // F#
+            }
+            KeyCode::Char('t') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(8);  // G#
+            }
+            KeyCode::Char('y') if self.mode == TrackerMode::Adjust && self.cursor_col < 4 => {
+                self.enter_note(10); // A#
+            }
+
+            // Space: Smart enter/adjust key
+            KeyCode::Char(' ') => {
                 if self.mode == TrackerMode::Adjust {
-                    // Exit adjust mode
+                    // Already in Adjust mode: exit to Normal
                     self.mode = TrackerMode::Normal;
                     self.status_message.clear();
                 } else {
-                    let pattern = self.pattern.read();
-                    let current_note = pattern.steps[self.cursor_row].notes[self.cursor_col];
+                    // Enter Adjust mode
+                    self.mode = TrackerMode::Adjust;
 
-                    if current_note == 0 {
-                        // Empty cell: insert C
-                        drop(pattern);
-                        self.enter_note(0);
-                    } else {
-                        // Note exists: enter adjust mode
-                        drop(pattern);
-                        self.mode = TrackerMode::Adjust;
-                        self.status_message = "ADJUST: j/k=±1 h/l=±10 Space/ESC=exit".to_string();
-                        self.status_type = StatusType::Info;
+                    // If in note column and no note exists, add default note (C at current octave)
+                    if self.cursor_col < 4 {
+                        let mut pattern = self.pattern.write();
+                        if pattern.steps[self.cursor_row].notes[self.cursor_col] == 0 {
+                            pattern.steps[self.cursor_row].notes[self.cursor_col] = self.current_octave * 12;
+                            self.modified = true;
+                        }
                     }
+
+                    self.status_message = "ADJUST: j/k=±1 h/l=±10 ESC/Space=exit".to_string();
+                    self.status_type = StatusType::Info;
                 }
             }
-            // Space in other columns: toggle playback
-            KeyCode::Char(' ') => {
+
+            // Enter: Toggle playback
+            KeyCode::Enter => {
                 self.transport.toggle();
             }
 
-            // Yank (copy) - always works, no conflicts with 'y'
+            // Yank (copy)
             KeyCode::Char('y') if self.mode != TrackerMode::Adjust => {
                 self.yank_selection();
             }
 
-            // Delete (cut) - Helix 'd' works when NOT in note columns
-            KeyCode::Char('d') if self.cursor_col >= 4 && self.mode != TrackerMode::Adjust => {
-                self.delete_selection();
-            }
-            // Shift+D works anywhere
-            KeyCode::Char('D') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            // Delete (cut)
+            KeyCode::Char('d') if self.mode != TrackerMode::Adjust => {
                 self.delete_selection();
             }
             // Delete/Backspace keys work anywhere
@@ -563,20 +873,15 @@ impl TrackerApp {
                 self.delete_selection();
             }
 
-            // Paste - avoid 'p' conflict: use Shift+P OR just in note columns
-            KeyCode::Char('p') if self.cursor_col < 4 && self.mode != TrackerMode::Adjust => {
-                if let Some(_) = self.clipboard {
-                    self.paste_clipboard(false);
-                }
-            }
-            KeyCode::Char('P') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            // Paste
+            KeyCode::Char('p') if self.mode != TrackerMode::Adjust => {
                 if let Some(_) = self.clipboard {
                     self.paste_clipboard(false);
                 }
             }
 
-            // Clear (only when NOT in note column to avoid conflict with 'c'=E)
-            KeyCode::Char('C') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            // Clear
+            KeyCode::Char('c') if self.mode != TrackerMode::Adjust => {
                 self.clear_selection();
             }
 
@@ -652,13 +957,6 @@ impl TrackerApp {
                 self.status_type = StatusType::Info;
             }
 
-            // Adjust selected effect (right hand - super easy!)
-            KeyCode::Char('-') if self.cursor_col >= 4 => {
-                self.adjust_effect(-10);
-            }
-            KeyCode::Char('=') => {
-                self.adjust_effect(10);
-            }
             KeyCode::Char('f') => {
                 self.freeze = !self.freeze;
                 let _ = self.midi_tx.send(MidiMessage::ControlChange {

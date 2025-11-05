@@ -1,5 +1,6 @@
 mod midi;
 mod state;
+mod theme;
 mod tracker;
 
 use anyhow::Result;
