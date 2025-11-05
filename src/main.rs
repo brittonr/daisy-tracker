@@ -56,8 +56,9 @@ fn main() -> Result<()> {
     let pattern = Arc::new(RwLock::new(Pattern::default()));
 
     // Create transport
-    let transport = Transport::new(pattern.clone(), midi_tx.clone());
-    let transport_handle = transport.spawn();
+    let (transport, control_rx) = Transport::new(pattern.clone(), midi_tx.clone());
+    let transport_clone = transport.clone();
+    let _transport_handle = transport_clone.spawn(control_rx);
 
     // Setup terminal
     enable_raw_mode()?;
@@ -84,8 +85,8 @@ fn main() -> Result<()> {
     result
 }
 
-fn run_app<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
+fn run_app(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TrackerApp,
 ) -> Result<()> {
     loop {

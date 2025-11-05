@@ -23,16 +23,16 @@ impl Default for TransportState {
 }
 
 /// Playback engine
+#[derive(Clone)]
 pub struct Transport {
     state: Arc<RwLock<TransportState>>,
     pattern: Arc<RwLock<Pattern>>,
     midi_tx: Sender<MidiMessage>,
     control_tx: Sender<TransportControl>,
-    control_rx: Receiver<TransportControl>,
 }
 
 #[derive(Debug, Clone)]
-enum TransportControl {
+pub(crate) enum TransportControl {
     Start,
     Stop,
     SetTempo(u16),
@@ -40,16 +40,17 @@ enum TransportControl {
 }
 
 impl Transport {
-    pub fn new(pattern: Arc<RwLock<Pattern>>, midi_tx: Sender<MidiMessage>) -> Self {
+    pub fn new(pattern: Arc<RwLock<Pattern>>, midi_tx: Sender<MidiMessage>) -> (Self, Receiver<TransportControl>) {
         let (control_tx, control_rx) = unbounded();
 
-        Self {
+        let transport = Self {
             state: Arc::new(RwLock::new(TransportState::default())),
             pattern,
             midi_tx,
             control_tx,
-            control_rx,
-        }
+        };
+
+        (transport, control_rx)
     }
 
     pub fn get_state(&self) -> TransportState {
@@ -62,6 +63,11 @@ impl Transport {
 
     pub fn stop(&self) {
         let _ = self.control_tx.send(TransportControl::Stop);
+        // Also send all notes off immediately
+        let _ = self.midi_tx.send(MidiMessage::ControlChange {
+            controller: 123,
+            value: 0,
+        });
     }
 
     pub fn toggle(&self) {
@@ -82,18 +88,18 @@ impl Transport {
     }
 
     /// Spawn playback thread
-    pub fn spawn(self) -> thread::JoinHandle<()> {
+    pub fn spawn(self, control_rx: Receiver<TransportControl>) -> thread::JoinHandle<()> {
         thread::spawn(move || {
-            self.playback_loop();
+            self.playback_loop(control_rx);
         })
     }
 
-    fn playback_loop(self) {
+    fn playback_loop(self, control_rx: Receiver<TransportControl>) {
         let mut tempo = self.pattern.read().tempo;
 
         loop {
             // Check for control messages
-            while let Ok(control) = self.control_rx.try_recv() {
+            while let Ok(control) = control_rx.try_recv() {
                 match control {
                     TransportControl::Start => {
                         self.state.write().playing = true;
@@ -122,8 +128,11 @@ impl Transport {
                 if current_step < pattern.steps.len() {
                     let step = &pattern.steps[current_step];
 
-                    // Send all active notes in the chord
-                    for &note in step.notes.iter().filter(|&&n| n > 0) {
+                    // Collect active notes
+                    let active_notes: Vec<u8> = step.notes.iter().copied().filter(|&n| n > 0).collect();
+
+                    // Send all Note Ons
+                    for &note in &active_notes {
                         let _ = self.midi_tx.send(MidiMessage::NoteOn {
                             note,
                             velocity: step.velocity,
@@ -137,12 +146,37 @@ impl Transport {
                     // Wait for step duration
                     let start = Instant::now();
                     while start.elapsed() < step_duration {
-                        thread::sleep(StdDuration::from_millis(1));
+                        // Check for control messages more frequently during wait
+                        if let Ok(control) = control_rx.try_recv() {
+                            match control {
+                                TransportControl::Stop => {
+                                    self.state.write().playing = false;
+                                    // Send Note Offs immediately
+                                    for &note in &active_notes {
+                                        let _ = self.midi_tx.send(MidiMessage::NoteOff { note });
+                                    }
+                                    break;
+                                }
+                                TransportControl::Shutdown => return,
+                                _ => {}
+                            }
+                        }
 
-                        // Check if stopped during sleep
+                        thread::sleep(StdDuration::from_millis(10));
+
+                        // Check if stopped
                         if !self.state.read().playing {
+                            // Send Note Offs
+                            for &note in &active_notes {
+                                let _ = self.midi_tx.send(MidiMessage::NoteOff { note });
+                            }
                             break;
                         }
+                    }
+
+                    // Send Note Offs at end of step duration
+                    for &note in &active_notes {
+                        let _ = self.midi_tx.send(MidiMessage::NoteOff { note });
                     }
 
                     // Advance to next step

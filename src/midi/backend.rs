@@ -58,7 +58,7 @@ impl MidiBackend {
 
         let connection = midi_out
             .connect(port, "daisy-tracker-out")
-            .context("Failed to connect to MIDI port")?;
+            .map_err(|e| anyhow::anyhow!("Failed to connect to MIDI port: {:?}", e))?;
 
         Ok(Self {
             connection: Some(connection),
